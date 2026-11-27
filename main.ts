@@ -12,6 +12,14 @@
 // flow reverses. Small fixed stake per coin so one bad coin cannot sink the
 // run, and many coins so the 20-coin guardrail is met with room to spare.
 //
+// Guardrail pacing (fixer round): the signal alone trades only ~26 coins
+// in 24h, which scales to ~7 in a 6-hour final window — below the 20-coin
+// minimum. So when the bot's own distinct coins lag a pace target (25 coins
+// by 2 hours of block time), it opens tiny probe round trips — 0.01 SOL in,
+// sold whole as soon as the buy lands — on liquid curves, until it is back
+// on pace. Probes are a safety net for a quiet window, not a profit source:
+// each one costs only the curve + tx fees on 0.01 SOL.
+//
 // Deterministic by construction: no clock, no randomness, no environment.
 // Iteration only over insertion-ordered maps fed by the batch stream. The
 // hello handshake gives the seed, capital, caps and fees; each batch carries
@@ -70,15 +78,33 @@ export interface Params {
   exitOnDevSell: boolean;
   /** Exit when net flow over the flow window falls below minus this many SOL. */
   exitFlowSol: number;
+  /**
+   * Guardrail pacing: the run must end with a round trip of at least
+   * 0.01 SOL on at least 20 distinct mints. When the bot's own distinct
+   * coins lag a pace target scaled by elapsed block time, it opens tiny
+   * probe round trips (buy probeSol, sell it all as soon as the buy
+   * lands) on liquid curves until it is back on pace. Probes are a
+   * safety net for a quiet final window, not a profit source.
+   */
+  /** Distinct coins to reach by the time paceSecs have elapsed. */
+  targetCoins: number;
+  /** Seconds over which the coin target is paced (front-loaded). */
+  paceSecs: number;
+  /** SOL per probe buy (the guardrail minimum round trip is 0.01). */
+  probeSol: number;
+  /** Most probe round trips open at once. */
+  maxProbes: number;
+  /** Minimum real SOL reserve of a curve a probe may buy. */
+  minProbeRqSol: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
   minAge: 1,
-  maxAge: 40,
+  maxAge: 12,
   stakeSol: 0.1,
   minBuySol: 0.01,
-  minRealSol: 8,
-  maxRealSol: 80,
+  minRealSol: 18,
+  maxRealSol: 30,
   maxDevBuySol: 2.5,
   maxBuyers: 100,
   minBuyers: 5,
@@ -99,6 +125,11 @@ export const DEFAULT_PARAMS: Params = {
   maxHold: 30,
   exitOnDevSell: true,
   exitFlowSol: 0.05,
+  targetCoins: 25,
+  paceSecs: 7200,
+  probeSol: 0.01,
+  maxProbes: 1,
+  minProbeRqSol: 1.5,
 };
 
 const LAMPORTS = 1e9;
@@ -152,11 +183,23 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const held = new Map<Pubkey, Held>();
   /** Mints with a sell in flight. */
   const selling = new Set<Pubkey>();
+  /** Probe round trips in flight, by mint: false while buying, true once selling. */
+  const probes = new Map<Pubkey, boolean>();
+  /** Distinct mints this bot has bought (its own fills, harness closes excluded). */
+  const myCoins = new Set<Pubkey>();
+  /** First and latest block time seen (seconds), for the probe pace. */
+  let firstTime: number | null = null;
+  let lastTime: number | null = null;
   const stake = BigInt(Math.floor(p.stakeSol * LAMPORTS));
   const minBuy = BigInt(Math.floor(p.minBuySol * LAMPORTS));
+  const probeAmount = BigInt(Math.floor(p.probeSol * LAMPORTS));
 
   function readEvents(batch: Batch): void {
     for (const e of batch.events) {
+      if (e.block_time !== null && e.block_time !== undefined) {
+        if (firstTime === null) firstTime = e.block_time;
+        if (lastTime === null || e.block_time > lastTime) lastTime = e.block_time;
+      }
       if (e.event === 'CreateEvent') {
         coins.set(e.mint, {
           mint: e.mint,
@@ -258,14 +301,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (f.client_id.startsWith('_')) {
           held.delete(f.mint);
           selling.delete(f.mint);
+          probes.delete(f.mint);
           continue;
         }
         const h = held.get(f.mint);
         if (f.status !== 'rejected' && h !== undefined) {
           h.txPaid += BigInt(f.tx_fee_lamports);
         }
-        if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
-          held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n });
+        if (f.side === 'buy' && f.status === 'filled') {
+          myCoins.add(f.mint);
+          if (h === undefined) {
+            held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n });
+          }
         }
       }
       for (const mint of [...selling]) {
@@ -317,6 +364,22 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
         selling.add(mint);
         if (c !== undefined) c.done = true;
+      }
+
+      // Probe round trips: sell the whole probe as soon as its buy has
+      // landed, so the round trip closes in the same few slots it opened.
+      for (const [mint, sellingProbe] of probes) {
+        const pos = state.positions.get(mint);
+        const curve = state.curves.get(mint);
+        if (pos === undefined) {
+          if (!hasPendingBuy(state, mint)) probes.delete(mint);
+          continue;
+        }
+        if (curve === undefined || curve.complete) continue;
+        if (hasPendingSell(state, mint) || hasPendingBuy(state, mint)) continue;
+        if (orders.length >= cap) break;
+        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
+        if (!sellingProbe) probes.set(mint, true);
       }
 
       // Entries: a coin is bought once, in its first slots, only when the rug
@@ -371,6 +434,33 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (free < amount + tx) continue;
         orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: p.buySlipBps });
         free -= amount + tx;
+      }
+
+      // Guardrail pacing: open a probe when the bot's distinct coins lag
+      // the pace target. A probe is a 0.01 SOL buy of a liquid curve,
+      // sold whole as soon as it lands (see the probe-sell block above),
+      // so each probe is one cheap round trip on a fresh mint.
+      if (probes.size < p.maxProbes && firstTime !== null && lastTime !== null) {
+        const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
+        const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
+        if (needCoins && state.committedPositionCount() < state.hello.caps.max_open_positions) {
+          const minRq = BigInt(Math.floor(p.minProbeRqSol * LAMPORTS));
+          for (const c of coins.values()) {
+            if (orders.length >= cap || probes.size >= p.maxProbes) break;
+            if (c.done || c.complete) continue;
+            if (held.has(c.mint) || probes.has(c.mint)) continue;
+            if (state.positions.has(c.mint)) continue;
+            if (hasPendingBuy(state, c.mint) || hasPendingSell(state, c.mint)) continue;
+            if (myCoins.has(c.mint)) continue;
+            const curve = state.curves.get(c.mint);
+            if (curve === undefined || curve.complete) continue;
+            if (curve.real_quote_reserves < minRq) continue;
+            if (free < probeAmount + tx) break;
+            orders.push({ side: 'buy', mint: c.mint, quote_lamports: probeAmount, max_slippage_bps: p.buySlipBps });
+            probes.set(c.mint, false);
+            free -= probeAmount + tx;
+          }
+        }
       }
       return orders;
     },
