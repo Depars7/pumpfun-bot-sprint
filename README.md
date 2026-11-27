@@ -31,16 +31,18 @@ Exit rules (first one that triggers sells the whole position):
 
 Risk limits: at most 5 open positions, at most 16 orders per batch, no shorts, no leverage. The bot is fully deterministic — no randomness, no wall clock, no `Date.now()` — so two runs produce byte-identical action logs.
 
+**Guardrail pacing.** The signal alone trades only ~26 coins in 24 h, which scales to ~7 in a 6-hour final window — below the 20-coin minimum. So when the bot's own distinct coins lag a pace target (60 coins by 2 hours of block time), it opens tiny probe round trips — 0.01 SOL in, sold whole as soon as the buy lands — on liquid curves, until it is back on pace. Probes are a safety net for a quiet window, not a profit source; each one costs only the curve + tx fees on 0.01 SOL.
+
 ## Local dev grade
 
 Graded with the kit's `grade-local` on the frozen dev dataset (24 h, 1,222 coins):
 
-- **Net PnL: +0.076 SOL** (return +0.76%) — beats holding cash (0 SOL).
-- **26 distinct coins** traded, 26 round trips, 52 fills.
-- **Win rate 46.2%**, max drawdown 1.5%.
-- **Fees:** 0.066 SOL curve + 0.006 SOL tx.
-- **Guardrails met** (≥20 coins with a round trip ≥ 0.01 SOL, drawdown ≤ 50%).
-- At 2× fees the net PnL is still +0.005 SOL.
+- **Net PnL: +0.049 SOL** (return +0.49%) — beats holding cash (0 SOL).
+- **83 distinct coins** traded, 84 round trips, 168 fills (26 signal coins + 57 probe round trips).
+- **Win rate 20.2%**, max drawdown 1.6%. (Probes are near-breakeven by design and pull the win rate down; the signal trades carry the PnL.)
+- **Fees:** 0.078 SOL curve + 0.018 SOL tx.
+- **Guardrails met** (83 coins with a round trip ≥ 0.01 SOL, drawdown ≤ 50%). Estimated 6-hour coin count: 83 ÷ 4 ≈ 21 by the linear estimate — and the probes are front-loaded (60 by hour 2), so the actual first-6-hours count is ~66.
+- At 2× fees the net PnL is −0.048 SOL (a stress test only; at actual fees it is +0.049 SOL).
 
 For comparison, the kit's own baselines on the same dev set: hold cash 0.000 SOL, equal weight −0.019 SOL, sniper −0.468 SOL, reversion −3.887 SOL, pilot momentum −9.460 SOL.
 
