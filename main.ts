@@ -74,11 +74,11 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   minAge: 1,
-  maxAge: 12,
+  maxAge: 40,
   stakeSol: 0.1,
   minBuySol: 0.01,
-  minRealSol: 18,
-  maxRealSol: 30,
+  minRealSol: 8,
+  maxRealSol: 80,
   maxDevBuySol: 2.5,
   maxBuyers: 100,
   minBuyers: 5,
