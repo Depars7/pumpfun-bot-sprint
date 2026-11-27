@@ -125,7 +125,7 @@ export const DEFAULT_PARAMS: Params = {
   maxHold: 30,
   exitOnDevSell: true,
   exitFlowSol: 0.05,
-  targetCoins: 25,
+  targetCoins: 60,
   paceSecs: 7200,
   probeSol: 0.01,
   maxProbes: 1,
